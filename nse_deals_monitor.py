@@ -42,7 +42,7 @@ from email.message import EmailMessage
 
 import pandas as pd
 import requests
-from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout, Error as PWError
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -129,6 +129,10 @@ class NSEBrowserSession:
         "--disable-dev-shm-usage",
         "--disable-infobars",
         "--window-size=1920,1080",
+        # NSE's Akamai edge resets the connection (net::ERR_HTTP2_PROTOCOL_ERROR)
+        # on headless Chromium's HTTP/2 fingerprint from datacenter IPs; HTTP/1.1
+        # avoids that fingerprint check entirely.
+        "--disable-http2",
     ]
 
     def __init__(self):
@@ -216,6 +220,12 @@ class NSEBrowserSession:
                     log.debug("Seeded %s", url)
                 except PWTimeout:
                     log.warning("Timeout seeding %s — continuing", url)
+                except PWError as exc:
+                    # Covers net::ERR_* failures (e.g. an Akamai HTTP/2 reset) —
+                    # must not crash the run; later URLs/cookie-refresh retries
+                    # may still succeed, and the caller's retry loop needs a
+                    # chance to run rather than the process dying here.
+                    log.warning("Error seeding %s: %s — continuing", url, exc)
         finally:
             page.close()
 
