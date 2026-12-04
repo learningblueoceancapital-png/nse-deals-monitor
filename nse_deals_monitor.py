@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 """
-NSE Bulk & Block Deal Monitor — Playwright Edition
+NSE Bulk & Block Deal Monitor
 ───────────────────────────────────────────────────
-Watches https://www.nseindia.com/all-reports for bulk and block deal
-files published by the exchange. As soon as new data appears for the
-current trading session, it is downloaded, processed into a formatted
-Excel report, and emailed automatically.
+Watches NSE's public bulk/block-deals CSV archive for deal files published
+by the exchange. As soon as new data appears for the current trading
+session, it is downloaded, processed into a formatted Excel report, and
+emailed automatically.
 
 How it works:
-  1. Playwright launches a real Chromium browser (bypasses Akamai / Cloudflare).
-  2. The browser navigates NSE, picking up all required session cookies.
-  3. Network responses are intercepted — when the exchange publishes today's
-     deals the API returns non-empty data; that triggers the pipeline.
-  4. Cookies are exported to a requests.Session so API polling is cheap
-     (no full page reload needed every cycle).
-  5. The browser is kept warm and cookies refreshed every COOKIE_TTL seconds.
+  1. Poll archives.nseindia.com's static bulk.csv / block.csv — these are
+     plain unauthenticated files with no bot/Akamai challenge (unlike
+     www.nseindia.com's live site/API, which blocks datacenter IPs such as
+     GitHub Actions runners; a prior Playwright-based approach that scraped
+     the live site was abandoned for this reason — see git history).
+  2. Each file always holds only the most-recently-published day's deals,
+     so a fetch whose Date column doesn't match the target trading date
+     means "not published yet" and the caller retries.
 
 Env vars (.env or shell):
   GMAIL_USER          your Gmail address
   GMAIL_APP_PASSWORD  16-char Gmail App Password
   EMAIL_TO            comma-separated recipients
   POLL_INTERVAL       seconds between API polls (default 120)
-  COOKIE_TTL          seconds before browser refreshes cookies (default 1800)
   OUTPUT_DIR          folder for saved Excel files (default: script dir)
 """
 
@@ -42,7 +42,6 @@ from email.message import EmailMessage
 
 import pandas as pd
 import requests
-from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout, Error as PWError
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -67,17 +66,17 @@ GMAIL_USER     = os.getenv("GMAIL_USER", "")
 GMAIL_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 EMAIL_TO       = [e.strip() for e in os.getenv("EMAIL_TO", "research@blueoceancapital.co.in").split(",") if e.strip()]
 POLL_INTERVAL  = int(os.getenv("POLL_INTERVAL", "120"))     # seconds between API polls
-COOKIE_TTL     = int(os.getenv("COOKIE_TTL",   "1800"))     # seconds before cookie refresh
 OUTPUT_DIR     = Path(os.getenv("OUTPUT_DIR", Path(__file__).parent))
 RETRY_INTERVAL = 15 * 60    # seconds between retries in run_once
 SEND_CUTOFF_HOUR = 22       # give up if no data by 10 PM IST
 IST            = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-# ── NSE URLs ───────────────────────────────────────────────────────────────────
-NSE_HOME       = "https://www.nseindia.com"
-NSE_ALL_REPORTS= "https://www.nseindia.com/all-reports"
-NSE_DEALS_PAGE = "https://www.nseindia.com/report-detail/display-bulk-and-block-deals"
-NSE_DEALS_API  = "https://www.nseindia.com/api/historicalOR/bulk-block-short-deals"
+# ── NSE archive URLs ──────────────────────────────────────────────────────────
+# Plain static CSV files, no bot/Akamai challenge — unlike www.nseindia.com.
+NSE_ARCHIVE_URLS = {
+    "bulk_deals":  "https://archives.nseindia.com/content/equities/bulk.csv",
+    "block_deals": "https://archives.nseindia.com/content/equities/block.csv",
+}
 
 # ── Column mapping — CSV download endpoint (returns ALL records, no server cap)
 # The JSON API is hard-capped at 70 records; csv=true bypasses that limit.
@@ -113,231 +112,89 @@ class FetchError(Exception):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Browser session
+# Deals fetch
 # ══════════════════════════════════════════════════════════════════════════════
 
 class NSEBrowserSession:
     """
-    Manages a persistent Playwright Chromium session.
-    Exports cookies to a requests.Session for lightweight API polling.
-    Auto-refreshes cookies when COOKIE_TTL expires.
+    Fetches bulk/block deals from NSE's public static CSV archive
+    (archives.nseindia.com) — plain unauthenticated files with no bot
+    challenge, unlike www.nseindia.com's live site/API which blocks
+    datacenter IPs (this is why GitHub Actions runners could never
+    reliably reach it). No browser, no cookies, no session state —
+    the name is kept for interface compatibility with existing callers.
     """
 
-    _BROWSER_ARGS = [
-        "--no-sandbox",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-dev-shm-usage",
-        "--disable-infobars",
-        "--window-size=1920,1080",
-        # NSE's Akamai edge resets the connection (net::ERR_HTTP2_PROTOCOL_ERROR)
-        # on headless Chromium's HTTP/2 fingerprint from datacenter IPs; HTTP/1.1
-        # avoids that fingerprint check entirely.
-        "--disable-http2",
-    ]
+    _HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+    }
 
     def __init__(self):
-        self._pw         = None
-        self._browser    = None
-        self._context    = None
-        self._api_session: requests.Session | None = None
-        self._cookie_ts  = 0.0   # epoch time of last cookie refresh
+        self._session = requests.Session()
+        self._session.headers.update(self._HEADERS)
 
-    # ── Lifecycle ──────────────────────────────────────────────────────────────
+    # ── Lifecycle (no-ops — kept so callers don't need to change) ───────────────
 
     def start(self) -> None:
-        """Launch browser and perform initial cookie seeding."""
-        log.info("Launching Chromium …")
-        self._pw      = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(
-            headless=True,
-            args=self._BROWSER_ARGS,
-        )
-        self._new_context()
-        self._seed_cookies()
+        log.info("Using NSE static archive (archives.nseindia.com) — no browser needed.")
 
     def stop(self) -> None:
-        if self._browser:
-            try:
-                self._browser.close()
-            except Exception:
-                pass
-        if self._pw:
-            try:
-                self._pw.stop()
-            except Exception:
-                pass
-        log.info("Browser stopped.")
-
-    # ── Cookie management ──────────────────────────────────────────────────────
-
-    def _new_context(self) -> None:
-        if self._context:
-            try:
-                self._context.close()
-            except Exception:
-                pass
-        self._context = self._browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1920, "height": 1080},
-            locale="en-IN",
-            timezone_id="Asia/Kolkata",
-            extra_http_headers={
-                "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-                "sec-ch-ua":          '"Chromium";v="124", "Google Chrome";v="124"',
-                "sec-ch-ua-mobile":   "?0",
-                "sec-ch-ua-platform": '"Windows"',
-            },
-        )
-        # Remove webdriver fingerprint
-        self._context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            Object.defineProperty(navigator, 'plugins',   {get: () => [1,2,3,4,5]});
-            Object.defineProperty(navigator, 'languages', {get: () => ['en-IN','en']});
-            window.chrome = {runtime: {}};
-        """)
-
-    def _seed_cookies(self) -> None:
-        """
-        Three-page visit sequence to acquire all NSE session cookies:
-          1. Homepage  →  bm_sz, ak_bmsc (Akamai)
-          2. All-Reports page  →  NSE navigation context
-          3. Deals page  →  nsit, nseappid cookies needed for the API
-        """
-        page = self._context.new_page()
-        try:
-            for url, wait_ms in [
-                (NSE_HOME,        2500),
-                (NSE_ALL_REPORTS, 2000),
-                (NSE_DEALS_PAGE,  3000),
-            ]:
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                    page.wait_for_timeout(wait_ms)
-                    log.debug("Seeded %s", url)
-                except PWTimeout:
-                    log.warning("Timeout seeding %s — continuing", url)
-                except PWError as exc:
-                    # Covers net::ERR_* failures (e.g. an Akamai HTTP/2 reset) —
-                    # must not crash the run; later URLs/cookie-refresh retries
-                    # may still succeed, and the caller's retry loop needs a
-                    # chance to run rather than the process dying here.
-                    log.warning("Error seeding %s: %s — continuing", url, exc)
-        finally:
-            page.close()
-
-        self._export_cookies()
-        self._cookie_ts = time.time()
-        log.info(
-            "Cookies refreshed — %s",
-            [c["name"] for c in self._context.cookies()],
-        )
-
-    def _export_cookies(self) -> None:
-        """Copy Playwright cookies into a requests.Session."""
-        self._api_session = requests.Session()
-        self._api_session.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "Accept":          "application/json, text/plain, */*",
-            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-            "Referer":         NSE_DEALS_PAGE,
-            "sec-fetch-dest":  "empty",
-            "sec-fetch-mode":  "cors",
-            "sec-fetch-site":  "same-origin",
-        })
-        for c in self._context.cookies():
-            self._api_session.cookies.set(
-                c["name"], c["value"],
-                domain=c.get("domain", "").lstrip("."),
-            )
+        pass
 
     def ensure_fresh(self) -> None:
-        """Refresh cookies if TTL has elapsed."""
-        if time.time() - self._cookie_ts > COOKIE_TTL:
-            log.info("Cookie TTL elapsed — refreshing …")
-            self._new_context()
-            self._seed_cookies()
+        pass
 
-    # ── API fetch ──────────────────────────────────────────────────────────────
+    # ── Fetch ────────────────────────────────────────────────────────────────
 
     def fetch_deals(self, option_type: str, nse_date: str) -> pd.DataFrame | None:
         """
-        Download the full CSV for a given deal type and date.
+        Download the exchange's own bulk/block-deals CSV archive and filter it
+        to the requested trading date.
 
-        Uses the &csv=true endpoint which returns ALL records with no server-side
-        cap (the JSON API is hard-capped at 70 records regardless of parameters).
+        The archive file always holds only the most-recently-published day's
+        deals (it takes no date parameters), so rows not matching nse_date
+        mean "not published yet" — same None semantics callers already expect.
 
-        nse_date format: DD-MM-YYYY
-        Returns None when the exchange has not yet published data for this date
-        (a genuinely empty/absent response). Raises FetchError when the request
-        itself fails after one cookie-refresh retry (401/403/network error) —
-        this must NOT be treated the same as "no data", or a transient block on
-        one leg (bulk/block) silently ships an incomplete report.
+        nse_date format: DD-MM-YYYY. Raises FetchError on a request/parse
+        failure so the caller retries rather than treating it as confirmed-empty.
         """
-        url = (
-            f"{NSE_DEALS_API}"
-            f"?optionType={option_type}&from={nse_date}&to={nse_date}&csv=true"
-        )
-        for attempt in range(2):   # 1 initial try + 1 retry after refreshing cookies
-            try:
-                resp = self._api_session.get(url, timeout=20)
+        url = NSE_ARCHIVE_URLS[option_type]
+        try:
+            resp = self._session.get(url, timeout=20)
+            resp.raise_for_status()
 
-                if resp.status_code in (401, 403):
-                    if attempt == 0:
-                        log.warning(
-                            "%d on %s — refreshing cookies and retrying",
-                            resp.status_code, option_type,
-                        )
-                        self._seed_cookies()
-                        continue
-                    raise FetchError(
-                        f"{option_type} still {resp.status_code} after cookie refresh"
-                    )
+            if not resp.content:
+                log.debug("%s: empty response", option_type)
+                return None
 
-                resp.raise_for_status()
+            df = pd.read_csv(
+                io.BytesIO(resp.content),
+                encoding="utf-8-sig",   # strips BOM
+                skipinitialspace=True,
+            )
+            df.columns = df.columns.str.strip()
 
-                if not resp.content:
-                    log.debug("%s: empty response — not yet published for %s", option_type, nse_date)
-                    return None
+            if df.empty or "Date" not in df.columns:
+                return None
 
-                # CSV is UTF-8 with BOM; requests decompresses gzip automatically
-                df = pd.read_csv(
-                    io.BytesIO(resp.content),
-                    encoding="utf-8-sig",   # strips BOM
-                    skipinitialspace=True,
-                )
+            target = datetime.datetime.strptime(nse_date, "%d-%m-%Y").strftime("%d-%b-%Y").upper()
+            df = df[df["Date"].astype(str).str.strip().str.upper() == target]
 
-                # Strip whitespace from column names (NSE adds trailing spaces)
-                df.columns = df.columns.str.strip()
+            if df.empty:
+                log.debug("%s: archive not yet updated for %s", option_type, nse_date)
+                return None
 
-                if df.empty:
-                    log.debug("%s: empty CSV for %s", option_type, nse_date)
-                    return None
+            log.info("%s: %d records for %s (archive)", option_type, len(df), nse_date)
+            return df
 
-                log.info("%s: %d records for %s (full CSV)", option_type, len(df), nse_date)
-                return df
-
-            except FetchError:
-                raise
-            except Exception as exc:
-                if attempt == 0:
-                    log.warning(
-                        "fetch_deals(%s, %s) failed: %s — refreshing cookies and retrying",
-                        option_type, nse_date, exc,
-                    )
-                    self._seed_cookies()
-                    continue
-                log.warning("fetch_deals(%s, %s) failed after retry: %s", option_type, nse_date, exc)
-                raise FetchError(f"{option_type} fetch failed for {nse_date}") from exc
-
-        raise FetchError(f"{option_type} fetch failed for {nse_date}")
+        except FetchError:
+            raise
+        except Exception as exc:
+            raise FetchError(f"{option_type} fetch failed for {nse_date}") from exc
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -699,7 +556,7 @@ def run_monitor() -> None:
     session.start()
 
     seen: dict[str, str] = {"bulk": "", "block": ""}
-    log.info("Monitor running — poll every %ds, cookie refresh every %ds", POLL_INTERVAL, COOKIE_TTL)
+    log.info("Monitor running — poll every %ds", POLL_INTERVAL)
 
     try:
         while not _shutdown:
