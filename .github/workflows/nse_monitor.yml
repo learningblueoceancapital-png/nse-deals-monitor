@@ -18,10 +18,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Python dependencies
-        run: pip install pandas openpyxl requests playwright python-dotenv
-
-      - name: Install Playwright Chromium + system deps
-        run: playwright install chromium --with-deps
+        run: pip install pandas openpyxl requests python-dotenv
 
       - name: Run NSE Deals Monitor
         env:
